@@ -5,6 +5,7 @@ import type { CheckResult, Monitor } from "./types.ts";
 
 const base: Monitor = {
   id: "m1",
+  userId: "u1",
   name: "テスト",
   url: "https://example.com/",
   intervalMin: 5,
@@ -37,6 +38,7 @@ test("1 回の失敗では停止扱いにせず、連続失敗で down を通知
   assert.equal(second.monitor.status, "down");
   assert.equal(second.event?.kind, "down");
   assert.equal(second.event?.detail, "HTTP 503");
+  assert.equal(second.event?.userId, "u1", "通知先を引けるよう持ち主を引き継ぐ");
 
   const third = applyResult(second.monitor, ng("2026-10-24T00:15:00.000Z"), "e3");
   assert.equal(third.event, null, "停止中の失敗は再通知しない");

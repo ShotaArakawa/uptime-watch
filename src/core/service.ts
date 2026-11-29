@@ -14,6 +14,11 @@ export interface RunOptions {
   newId?: () => string;
   /** 同時に投げるリクエスト数の上限 */
   concurrency?: number;
+  /**
+   * 1 回の実行でチェックする最大件数。Workers は 1 回の実行で外部に出せるリクエスト数に上限があるため、
+   * 期限の古いものから順にこの件数だけ処理し、残りは次の cron に回す
+   */
+  maxPerRun?: number;
 }
 
 export interface RunSummary {
@@ -25,8 +30,8 @@ export interface RunSummary {
 export async function runDueChecks(options: RunOptions): Promise<RunSummary> {
   const now = options.now ?? Date.now;
   const newId = options.newId ?? (() => crypto.randomUUID());
-  const monitors = await options.repo.listMonitors();
-  const targets = options.force ? monitors : monitors.filter((m) => isDue(m, now()));
+  const limit = options.maxPerRun ?? Number.POSITIVE_INFINITY;
+  const targets = await pickTargets(options, now(), limit);
   const events: StatusEvent[] = [];
 
   const queue = [...targets];
@@ -40,6 +45,17 @@ export async function runDueChecks(options: RunOptions): Promise<RunSummary> {
   await Promise.all(Array.from({ length: lanes }, worker));
 
   return { checked: targets.length, events };
+}
+
+async function pickTargets(options: RunOptions, nowMs: number, limit: number): Promise<Monitor[]> {
+  if (!options.force && options.repo.listDueMonitors && Number.isFinite(limit)) {
+    return options.repo.listDueMonitors(nowMs, limit);
+  }
+  const monitors = await options.repo.listMonitors();
+  const due = options.force ? monitors : monitors.filter((m) => isDue(m, nowMs));
+  // 未チェック → 最終チェックの古い順
+  due.sort((a, b) => (a.lastCheckedAt ?? "").localeCompare(b.lastCheckedAt ?? ""));
+  return due.slice(0, limit);
 }
 
 async function checkOne(m: Monitor, options: RunOptions, newId: () => string): Promise<StatusEvent | null> {

@@ -1,0 +1,6 @@
+# Worker をローカルで動かす時の秘密情報・設定(wrangler dev が .dev.vars を読み込む)
+# このファイルを .dev.vars にコピーして値を入れる。.dev.vars は git に入れない(.gitignore 済み)
+#
+# 未設定でも動く: その場合ログインリンクは画面とコンソールに表示される(DEV_MODE=1 かつ localhost のときだけ)
+RESEND_API_KEY=
+MAIL_FROM=

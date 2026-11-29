@@ -10,6 +10,7 @@ import type { Monitor, StatusEvent } from "./types.ts";
 function monitor(id: string, url: string, lastCheckedAt: string | null = null): Monitor {
   return {
     id,
+    userId: "u1",
     name: id,
     url,
     intervalMin: 5,
@@ -100,6 +101,7 @@ test("HTTP チェッカー: ステータスとタイムアウトの判定", asyn
 test("通知文", () => {
   const text = formatMessage({
     id: "e1",
+    userId: "u1",
     kind: "down",
     monitorId: "a",
     monitorName: "公式サイト",
@@ -109,4 +111,65 @@ test("通知文", () => {
   });
   assert.match(text, /^【停止】公式サイト/);
   assert.match(text, /HTTP 503/);
+});
+
+test("maxPerRun: 期限の古いものから上限件数だけチェックする", async () => {
+  const repo = new MemoryRepo({
+    monitors: [
+      monitor("new", "https://new.example/"),
+      monitor("old", "https://old.example/", "2026-10-24T00:00:00.000Z"),
+      monitor("mid", "https://mid.example/", "2026-10-24T00:03:00.000Z"),
+    ],
+    events: [],
+  });
+  const seen: string[] = [];
+  const checker = async (url: string) => {
+    seen.push(url);
+    return { at: new Date().toISOString(), ok: true, statusCode: 200, responseMs: 1 };
+  };
+  const s = await runDueChecks({ repo, checker, notifier: recorder(), maxPerRun: 2, concurrency: 1, now: () => Date.parse("2026-10-24T01:00:00.000Z") });
+  assert.equal(s.checked, 2);
+  assert.deepEqual(seen, ["https://new.example/", "https://old.example/"]);
+});
+
+test("チェック中に削除された監視対象は保存で復活しない", async () => {
+  const repo = new MemoryRepo({ monitors: [monitor("a", "https://a.example/")], events: [] });
+  const checker = async () => {
+    await repo.removeMonitor("a");
+    return { at: new Date().toISOString(), ok: true, statusCode: 200, responseMs: 1 };
+  };
+  await runDueChecks({ repo, checker, notifier: recorder() });
+  assert.equal((await repo.listMonitors()).length, 0);
+});
+
+test("HTTP チェッカー: リダイレクトを追従し、行き先ごとに検査する", async () => {
+  const routes: Record<string, Response | (() => Response)> = {};
+  const fetchFn = (async (u: string) => {
+    const r = routes[u];
+    return typeof r === "function" ? r() : r ?? new Response("nf", { status: 404 });
+  }) as unknown as typeof fetch;
+  const redirect = (to: string) => () => new Response(null, { status: 301, headers: { location: to } });
+  routes["https://a.example/"] = redirect("/home");
+  routes["https://a.example/home"] = () => new Response("ok", { status: 200 });
+  routes["https://evil.example/"] = redirect("http://169.254.169.254/latest/meta-data/");
+  routes["https://loop.example/"] = redirect("https://loop.example/");
+
+  const validateUrl = (u: string) => (new URL(u).hostname.startsWith("169.254.") ? "社内・ローカルのアドレスは監視できません" : null);
+  const check = createHttpChecker({ fetchFn, validateUrl });
+
+  const ok = await check("https://a.example/");
+  assert.equal(ok.ok, true);
+  assert.equal(ok.statusCode, 200);
+
+  const evil = await check("https://evil.example/");
+  assert.equal(evil.ok, false);
+  assert.match(evil.error!, /リダイレクト先を確認できません/);
+
+  const loop = await check("https://loop.example/");
+  assert.equal(loop.ok, false);
+  assert.match(loop.error!, /リダイレクトが多すぎます/);
+
+  // Location のない 3xx はそのまま正常扱い
+  routes["https://nm.example/"] = () => new Response(null, { status: 304 });
+  assert.equal((await check("https://nm.example/")).ok, true);
 });

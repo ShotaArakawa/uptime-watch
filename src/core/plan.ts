@@ -11,8 +11,13 @@ export interface PlanLimit {
 
 export const PLANS: Record<Plan, PlanLimit> = {
   free: { label: "無料", maxMonitors: 3, minIntervalMin: 5 },
-  pro: { label: "有料(モック)", maxMonitors: 50, minIntervalMin: 1 },
+  // 課金は未実装。デモモードの切り替えと、将来の有料プランのための定義
+  pro: { label: "有料(準備中)", maxMonitors: 50, minIntervalMin: 1 },
 };
+
+export function toPlan(value: string | null | undefined): Plan {
+  return value === "pro" ? "pro" : "free";
+}
 
 export const INTERVAL_CHOICES = [1, 5, 10, 30, 60];
 
@@ -47,13 +52,27 @@ export function validateTarget(raw: string, options: TargetOptions): string | nu
   return null;
 }
 
-/** SSRF 対策の簡易判定。名前解決後の IP までは見ていない(本実装で要強化) */
+/**
+ * SSRF 対策の判定(ホスト名の文字列で判断する)。
+ * 10 進数表記などの IPv4(例 2130706433)は URL の解析時に 127.0.0.1 へ正規化されるのでここで弾ける。
+ * 名前解決後の IP までは見ていない。Workers の fetch は Cloudflare の外側から出ていくため
+ * 運営者の内部ネットワークには届かないが、リダイレクト先は check.ts で毎回この判定をかける。
+ */
 export function isPrivateHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
     return true;
   }
-  if (h === "::1" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) return true;
+  if (h.includes(":")) {
+    // IPv6。IPv4 埋め込み(::ffff:127.0.0.1 → ::ffff:7f00:1)は IPv4 として判定する
+    const mapped = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mapped) {
+      const hi = parseInt(mapped[1], 16);
+      const lo = parseInt(mapped[2], 16);
+      return isPrivateHost(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    return h === "::" || h === "::1" || h.startsWith("::ffff:") || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
+  }
   const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
   if (!m) return false;
   const [a, b] = [Number(m[1]), Number(m[2])];
@@ -64,8 +83,33 @@ export function isPrivateHost(hostname: string): boolean {
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127)
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
   );
+}
+
+/** 通知用 Webhook として受け付けるホスト(任意の URL に POST させないため) */
+export const WEBHOOK_HOSTS = ["hooks.slack.com", "discord.com", "discordapp.com"];
+
+/** 通知先 Webhook URL の検査。空文字は「未設定」として OK */
+export function validateWebhookUrl(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return "Webhook URL の形式が正しくありません";
+  }
+  if (url.protocol !== "https:") return "Webhook URL は https:// で始まるものだけ使えます";
+  if (!WEBHOOK_HOSTS.includes(url.hostname)) {
+    return "Webhook は Slack(hooks.slack.com)か Discord(discord.com)の URL のみ対応しています";
+  }
+  if (url.hostname !== "hooks.slack.com" && !url.pathname.startsWith("/api/webhooks/")) {
+    return "Discord の Webhook URL は https://discord.com/api/webhooks/... の形式です";
+  }
+  return null;
 }
 
 /** 入力を検査して新しい監視対象を作る。エラー時は文字列を返す */
@@ -73,7 +117,7 @@ export function createMonitor(
   input: NewMonitorInput,
   existing: Monitor[],
   plan: Plan,
-  options: TargetOptions & { id: string; now: Date },
+  options: TargetOptions & { id: string; userId: string; now: Date },
 ): Monitor | string {
   const limit = PLANS[plan];
   if (existing.length >= limit.maxMonitors) {
@@ -87,9 +131,13 @@ export function createMonitor(
   if (input.intervalMin < limit.minIntervalMin) {
     return `${limit.label}プランのチェック間隔は ${limit.minIntervalMin} 分以上です`;
   }
+  const name = input.name.trim() || new URL(url).hostname;
+  if (name.length > 80) return "名前は 80 文字以内にしてください";
+  if (url.length > 2000) return "URL が長すぎます";
   return {
     id: options.id,
-    name: input.name.trim() || new URL(url).hostname,
+    userId: options.userId,
+    name,
     url,
     intervalMin: input.intervalMin,
     status: "pending",

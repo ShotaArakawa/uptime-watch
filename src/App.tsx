@@ -1,73 +1,50 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { createApi, LocalApi, type Snapshot } from "./api.ts";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { AuthRequiredError, createApi, HttpApi, LocalApi, type Account, type MonitorApi, type Snapshot } from "./api.ts";
 import { INTERVAL_CHOICES, PLANS, type Plan } from "./core/plan.ts";
 import { averageResponseMs, uptimePercent } from "./core/status.ts";
 import type { Monitor, MonitorStatus } from "./core/types.ts";
 
-/** 画面を開いている間の自動チェック間隔。本番では Workers の cron が担当する */
-const AUTO_CHECK_MS = 30_000;
+/** 画面を開いている間の更新間隔。本番のチェック自体は Workers の cron が行う */
+const REFRESH_MS = 30_000;
 const SETTINGS_KEY = "uptime-watch:settings";
 
-interface Settings {
-  plan: Plan;
-  email: string;
-  webhook: string;
-}
-
-const DEFAULT_SETTINGS: Settings = { plan: "free", email: "", webhook: "" };
-
 const STATUS_LABEL: Record<MonitorStatus, string> = { up: "正常", down: "停止", pending: "確認待ち" };
-
-function loadSettings(): Settings {
-  try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
-    return raw ? { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) } : DEFAULT_SETTINGS;
-  } catch {
-    return DEFAULT_SETTINGS;
-  }
-}
 
 function formatTime(iso: string | null): string {
   if (!iso) return "—";
   return new Date(iso).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 export function App() {
   const api = useMemo(createApi, []);
-  const [data, setData] = useState<Snapshot>({ monitors: [], events: [] });
-  const [settings, setSettings] = useState<Settings>(loadSettings);
-  const [form, setForm] = useState({ name: "", url: "", intervalMin: 5 });
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [, setTick] = useState(0);
+  return api instanceof LocalApi ? <DemoApp api={api} /> : <LiveApp api={api as HttpApi} />;
+}
 
-  const refresh = useCallback(async () => {
-    try {
-      setData(await api.load());
-    } catch (e) {
-      setError(`データを読み込めませんでした: ${(e as Error).message}`);
-    }
-  }, [api]);
+// ---------------------------------------------------------------- デモモード
 
-  const check = useCallback(
-    async (force: boolean) => {
-      setBusy(true);
-      try {
-        await api.checkAll(force);
-        await refresh();
-      } finally {
-        setBusy(false);
-      }
-    },
-    [api, refresh],
-  );
+interface DemoSettings {
+  plan: Plan;
+  email: string;
+  webhook: string;
+}
 
-  useEffect(() => {
-    // 初回表示で期限切れのものをチェックし、以降は一定間隔で回す
-    void check(false);
-    const id = setInterval(() => void check(false), AUTO_CHECK_MS);
-    return () => clearInterval(id);
-  }, [check]);
+const DEFAULT_DEMO_SETTINGS: DemoSettings = { plan: "free", email: "", webhook: "" };
+
+function loadDemoSettings(): DemoSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    return raw ? { ...DEFAULT_DEMO_SETTINGS, ...(JSON.parse(raw) as Partial<DemoSettings>) } : DEFAULT_DEMO_SETTINGS;
+  } catch {
+    return DEFAULT_DEMO_SETTINGS;
+  }
+}
+
+function DemoApp({ api }: { api: LocalApi }) {
+  const [settings, setSettings] = useState<DemoSettings>(loadDemoSettings);
 
   useEffect(() => {
     try {
@@ -77,7 +54,387 @@ export function App() {
     }
   }, [settings]);
 
-  const limit = PLANS[settings.plan];
+  return (
+    <Shell
+      badge={<span className="mode mode-local">デモモード(ブラウザ内で模擬チェック)</span>}
+      side={
+        <label className="plan">
+          <input
+            type="checkbox"
+            checked={settings.plan === "pro"}
+            onChange={(e) => setSettings({ ...settings, plan: e.target.checked ? "pro" : "free" })}
+          />
+          有料プラン(モック)
+        </label>
+      }
+    >
+      <Dashboard
+        api={api}
+        plan={settings.plan}
+        autoCheck
+        aside={
+          <section className="panel">
+            <h2>通知先</h2>
+            <label className="stack">
+              メール
+              <input
+                type="email"
+                value={settings.email}
+                placeholder="you@example.com"
+                onChange={(e) => setSettings({ ...settings, email: e.target.value })}
+              />
+            </label>
+            <label className="stack">
+              Slack / Discord の Webhook URL
+              <input
+                value={settings.webhook}
+                placeholder="https://hooks.slack.com/..."
+                onChange={(e) => setSettings({ ...settings, webhook: e.target.value })}
+              />
+            </label>
+            <p className="muted small">デモモードでは実際には送信しません(通知はコンソール出力のモック)。</p>
+          </section>
+        }
+      />
+    </Shell>
+  );
+}
+
+// ---------------------------------------------------------------- 本番(ログインあり)
+
+function LiveApp({ api }: { api: HttpApi }) {
+  /** undefined = 確認中 */
+  const [account, setAccount] = useState<Account | null | undefined>(undefined);
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      // メールのログインリンク(/#login=トークン)から来た場合
+      const m = window.location.hash.match(/^#login=([\w-]+)$/);
+      if (m) {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+        try {
+          const user = await api.verifyLogin(m[1]);
+          if (!cancelled) setAccount(user);
+          return;
+        } catch (e) {
+          if (!cancelled) setLoginError(errorMessage(e));
+        }
+      }
+      try {
+        const user = await api.me();
+        if (!cancelled) setAccount(user);
+      } catch (e) {
+        if (!cancelled) {
+          setLoginError(`サーバーに接続できませんでした: ${errorMessage(e)}`);
+          setAccount(null);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  if (account === undefined) {
+    return (
+      <Shell>
+        <p className="muted">読み込み中…</p>
+      </Shell>
+    );
+  }
+
+  if (account === null) {
+    return (
+      <Shell>
+        <LoginView api={api} initialError={loginError} />
+      </Shell>
+    );
+  }
+
+  return (
+    <Shell
+      side={
+        <span className="account">
+          <span className="muted small">{account.email}</span>
+          <button
+            type="button"
+            className="link"
+            onClick={async () => {
+              await api.logout().catch(() => {});
+              setAccount(null);
+            }}
+          >
+            ログアウト
+          </button>
+        </span>
+      }
+    >
+      <Dashboard
+        api={api}
+        plan={account.plan}
+        onAuthLost={() => setAccount(null)}
+        aside={
+          <>
+            <NotificationPanel api={api} account={account} onSaved={setAccount} />
+            <AccountPanel api={api} onDeleted={() => setAccount(null)} />
+          </>
+        }
+      />
+    </Shell>
+  );
+}
+
+function LoginView({ api, initialError }: { api: HttpApi; initialError: string | null }) {
+  const [email, setEmail] = useState("");
+  const [agreed, setAgreed] = useState(false);
+  const [state, setState] = useState<{ kind: "idle" | "sending" | "sent"; devLink?: string }>({ kind: "idle" });
+  const [error, setError] = useState<string | null>(initialError);
+
+  async function onSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setState({ kind: "sending" });
+    try {
+      const r = await api.requestLogin(email);
+      setState({ kind: "sent", devLink: r.devLink });
+    } catch (err) {
+      setError(errorMessage(err));
+      setState({ kind: "idle" });
+    }
+  }
+
+  return (
+    <div className="login">
+      <section className="panel">
+        <h2>ログイン / 新規登録</h2>
+        <p className="muted small">
+          メールアドレスにログイン用のリンクを送ります。パスワードは不要です。初めての方はそのまま登録になります(無料)。
+        </p>
+        {state.kind === "sent" ? (
+          <div className="notice" role="status">
+            <p>
+              <strong>{email}</strong> にログインリンクを送りました。15 分以内にメールのリンクを開いてください。
+            </p>
+            <p className="muted small">届かない場合は迷惑メールフォルダを確認するか、少し待ってからもう一度お試しください。</p>
+            {state.devLink && (
+              <p className="small">
+                開発用(メール未設定): <a href={state.devLink} onClick={() => setTimeout(() => location.reload(), 0)}>ログインリンクを開く</a>
+              </p>
+            )}
+            <button type="button" className="link" onClick={() => setState({ kind: "idle" })}>
+              別のアドレスで送り直す
+            </button>
+          </div>
+        ) : (
+          <form className="stack-form" onSubmit={onSubmit}>
+            <label className="stack">
+              メールアドレス
+              <input type="email" required value={email} autoComplete="email" placeholder="you@example.com" onChange={(e) => setEmail(e.target.value)} />
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
+              <span>
+                <a href="/terms.html" target="_blank" rel="noopener">利用規約</a>と
+                <a href="/privacy.html" target="_blank" rel="noopener">プライバシーポリシー</a>に同意する
+              </span>
+            </label>
+            <button type="submit" disabled={!agreed || state.kind === "sending"}>
+              {state.kind === "sending" ? "送信中…" : "ログインリンクを送る"}
+            </button>
+          </form>
+        )}
+        {error && <p className="error" role="alert">{error}</p>}
+      </section>
+      <section className="panel">
+        <h2>できること(無料プラン)</h2>
+        <ul className="features">
+          <li>URL を {PLANS.free.maxMonitors} 件まで登録し、{PLANS.free.minIntervalMin} 分ごとに自動で確認</li>
+          <li>2 回続けて失敗したら「停止」としてメールで通知、復旧したら停止時間つきで通知</li>
+          <li>Slack / Discord の Webhook にも通知できます</li>
+          <li>稼働率・平均応答時間・直近の結果をひと目で確認</li>
+        </ul>
+      </section>
+    </div>
+  );
+}
+
+function NotificationPanel({ api, account, onSaved }: { api: HttpApi; account: Account; onSaved: (a: Account) => void }) {
+  const [notifyEmail, setNotifyEmail] = useState(account.notifyEmail);
+  const [webhookUrl, setWebhookUrl] = useState(account.webhookUrl);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const dirty = notifyEmail !== account.notifyEmail || webhookUrl !== account.webhookUrl;
+
+  async function run(action: () => Promise<string>) {
+    setBusy(true);
+    setMessage(null);
+    try {
+      setMessage({ ok: true, text: await action() });
+    } catch (e) {
+      setMessage({ ok: false, text: errorMessage(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <h2>通知先</h2>
+      <label className="check">
+        <input type="checkbox" checked={notifyEmail} onChange={(e) => setNotifyEmail(e.target.checked)} />
+        <span>
+          メールで通知する <span className="muted small">({account.email})</span>
+        </span>
+      </label>
+      <label className="stack">
+        Slack / Discord の Webhook URL(任意)
+        <input value={webhookUrl} placeholder="https://hooks.slack.com/services/..." onChange={(e) => setWebhookUrl(e.target.value)} />
+      </label>
+      <div className="row-buttons">
+        <button
+          type="button"
+          disabled={!dirty || busy}
+          onClick={() =>
+            void run(async () => {
+              onSaved(await api.saveSettings({ notifyEmail, webhookUrl }));
+              return "保存しました";
+            })
+          }
+        >
+          保存
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          disabled={dirty || busy}
+          title={dirty ? "先に保存してください" : undefined}
+          onClick={() =>
+            void run(async () => {
+              await api.testNotify();
+              return "テスト通知を送りました";
+            })
+          }
+        >
+          テスト送信
+        </button>
+      </div>
+      {message && (
+        <p className={message.ok ? "muted small" : "error"} role={message.ok ? "status" : "alert"}>
+          {message.text}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function AccountPanel({ api, onDeleted }: { api: HttpApi; onDeleted: () => void }) {
+  return (
+    <section className="panel">
+      <h2>アカウント</h2>
+      <p className="muted small">退会すると、登録した URL・通知履歴・通知設定がすべて削除されます。</p>
+      <button
+        type="button"
+        className="link danger-link"
+        onClick={async () => {
+          if (!confirm("退会してすべてのデータを削除しますか?この操作は取り消せません。")) return;
+          try {
+            await api.deleteAccount();
+            onDeleted();
+          } catch (e) {
+            alert(errorMessage(e));
+          }
+        }}
+      >
+        退会する
+      </button>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------- 共通
+
+function Shell({ badge, side, children }: { badge?: ReactNode; side?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="app">
+      <header className="header">
+        <div>
+          <h1>かんたん死活監視</h1>
+          <p className="lead">URL を登録すると定期的に確認し、落ちたら通知します。</p>
+        </div>
+        <div className="header-side">
+          {badge}
+          {side}
+        </div>
+      </header>
+      {children}
+      <footer className="footer muted small">
+        <a href="/terms.html">利用規約</a>
+        <a href="/privacy.html">プライバシーポリシー</a>
+      </footer>
+    </div>
+  );
+}
+
+interface DashboardProps {
+  api: MonitorApi;
+  plan: Plan;
+  aside: ReactNode;
+  /** true なら画面側で定期的にチェックを回す(デモ用)。false なら一覧の再読み込みだけ */
+  autoCheck?: boolean;
+  onAuthLost?: () => void;
+}
+
+function Dashboard({ api, plan, aside, autoCheck = false, onAuthLost }: DashboardProps) {
+  const [data, setData] = useState<Snapshot>({ monitors: [], events: [] });
+  const [form, setForm] = useState({ name: "", url: "", intervalMin: PLANS[plan].minIntervalMin });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [, setTick] = useState(0);
+
+  const handleError = useCallback(
+    (e: unknown, prefix: string) => {
+      if (e instanceof AuthRequiredError) {
+        onAuthLost?.();
+        return;
+      }
+      setError(`${prefix}: ${errorMessage(e)}`);
+    },
+    [onAuthLost],
+  );
+
+  const refresh = useCallback(async () => {
+    try {
+      setData(await api.load());
+    } catch (e) {
+      handleError(e, "データを読み込めませんでした");
+    }
+  }, [api, handleError]);
+
+  const check = useCallback(
+    async (force: boolean) => {
+      setBusy(true);
+      try {
+        await api.checkAll(force);
+        await refresh();
+      } catch (e) {
+        handleError(e, "チェックに失敗しました");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, refresh, handleError],
+  );
+
+  useEffect(() => {
+    const tick = () => void (autoCheck ? check(false) : refresh());
+    tick();
+    const id = setInterval(tick, REFRESH_MS);
+    return () => clearInterval(id);
+  }, [autoCheck, check, refresh]);
+
+  const limit = PLANS[plan];
   const counts = useMemo(() => {
     const c = { up: 0, down: 0, pending: 0 };
     for (const m of data.monitors) c[m.status]++;
@@ -87,18 +444,28 @@ export function App() {
   async function onAdd(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    const message = await api.add(form, settings.plan);
-    if (message) {
-      setError(message);
+    try {
+      const message = await api.add(form, plan);
+      if (message) {
+        setError(message);
+        return;
+      }
+    } catch (err) {
+      handleError(err, "登録に失敗しました");
       return;
     }
     setForm({ name: "", url: "", intervalMin: Math.max(form.intervalMin, limit.minIntervalMin) });
+    // 本番では登録直後に 1 回チェックして状態を出す(以降は cron)
     await check(false);
   }
 
   async function onRemove(m: Monitor) {
     if (!confirm(`「${m.name}」の監視をやめますか?`)) return;
-    await api.remove(m.id);
+    try {
+      await api.remove(m.id);
+    } catch (e) {
+      handleError(e, "削除に失敗しました");
+    }
     await refresh();
   }
 
@@ -109,25 +476,7 @@ export function App() {
   }
 
   return (
-    <div className="app">
-      <header className="header">
-        <div>
-          <h1>かんたん死活監視</h1>
-          <p className="lead">URL を登録すると定期的に確認し、落ちたら通知します。</p>
-        </div>
-        <div className="header-side">
-          <span className={`mode mode-${api.mode}`}>{api.mode === "local" ? "デモモード(ブラウザ内で模擬チェック)" : "API 接続中"}</span>
-          <label className="plan">
-            <input
-              type="checkbox"
-              checked={settings.plan === "pro"}
-              onChange={(e) => setSettings({ ...settings, plan: e.target.checked ? "pro" : "free" })}
-            />
-            有料プラン(モック)
-          </label>
-        </div>
-      </header>
-
+    <>
       <section className="tiles" aria-label="概要">
         <div className="tile">
           <span className="tile-label">監視中</span>
@@ -157,7 +506,7 @@ export function App() {
             <form className="add-form" onSubmit={onAdd}>
               <label>
                 名前(任意)
-                <input value={form.name} placeholder="公式サイト" onChange={(e) => setForm({ ...form, name: e.target.value })} />
+                <input value={form.name} maxLength={80} placeholder="公式サイト" onChange={(e) => setForm({ ...form, name: e.target.value })} />
               </label>
               <label className="grow">
                 URL
@@ -213,29 +562,7 @@ export function App() {
         </main>
 
         <aside>
-          <section className="panel">
-            <h2>通知先</h2>
-            <label className="stack">
-              メール
-              <input
-                type="email"
-                value={settings.email}
-                placeholder="you@example.com"
-                onChange={(e) => setSettings({ ...settings, email: e.target.value })}
-              />
-            </label>
-            <label className="stack">
-              Slack / Discord の Webhook URL
-              <input
-                value={settings.webhook}
-                placeholder="https://hooks.slack.com/..."
-                onChange={(e) => setSettings({ ...settings, webhook: e.target.value })}
-              />
-            </label>
-            <p className="muted small">
-              雛形では実際には送信しません(通知はコンソール出力のモック)。本実装で Workers からメール・Webhook に送ります。
-            </p>
-          </section>
+          {aside}
 
           <section className="panel">
             <h2>通知履歴</h2>
@@ -257,7 +584,7 @@ export function App() {
           </section>
         </aside>
       </div>
-    </div>
+    </>
   );
 }
 

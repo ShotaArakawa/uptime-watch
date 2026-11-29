@@ -4,12 +4,16 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --mode demo",
+    "dev:api": "vite",
     "build": "tsc -b && tsc -p worker && vite build",
-    "preview": "vite preview",
+    "preview": "vite preview --mode demo",
     "typecheck": "tsc -b && tsc -p worker",
-    "test": "node --test src/core/*.test.ts",
-    "worker:dev": "wrangler dev --test-scheduled --var ALLOW_PRIVATE_HOSTS:1"
+    "test": "node --test --disable-warning=ExperimentalWarning src/core/*.test.ts worker/*.test.ts",
+    "worker:dev": "vite build && wrangler dev --test-scheduled --var ALLOW_PRIVATE_HOSTS:1 --var DEV_MODE:1",
+    "db:migrate:local": "wrangler d1 migrations apply uptime-watch --local",
+    "db:migrate:remote": "wrangler d1 migrations apply uptime-watch --remote",
+    "deploy": "npm run build && npm test && wrangler deploy"
   },
   "dependencies": {
     "react": "^18.3.1",

@@ -14,5 +14,5 @@
     "allowImportingTsExtensions": true
   },
   "include": ["./**/*.ts", "../src/core/**/*.ts"],
-  "exclude": ["../src/core/**/*.test.ts"]
+  "exclude": ["../src/core/**/*.test.ts", "./**/*.test.ts", "./testing/**"]
 }

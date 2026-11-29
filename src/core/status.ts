@@ -43,7 +43,7 @@ function makeEvent(
   r: CheckResult,
   detail: string,
 ): StatusEvent {
-  return { id, kind, monitorId: m.id, monitorName: m.name, url: m.url, at: r.at, detail };
+  return { id, userId: m.userId, kind, monitorId: m.id, monitorName: m.name, url: m.url, at: r.at, detail };
 }
 
 function downtimeDetail(prev: Monitor, r: CheckResult): string {
